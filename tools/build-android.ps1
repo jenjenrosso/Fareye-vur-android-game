@@ -1,0 +1,105 @@
+# Gradle'siz tam derleme: aapt2 + kotlinc(embeddable) + d8 + zipalign + apksigner
+param(
+    [string]$ProjectDir = "C:\Users\mskaraoglu\Desktop\Python çalışmalar\ANTIGRAVITY\Google Play Store\Oyunlar\Fareye Vur",
+    [string]$WorkDir = "$env:TEMP\fareye-build",
+    [string]$SdkDir = "$env:LOCALAPPDATA\Android\Sdk"
+)
+$ErrorActionPreference = 'Stop'
+
+$DepsDir = Join-Path $WorkDir 'deps'
+$Stage = Join-Path $WorkDir 'stage'
+$OutApk = Join-Path $ProjectDir 'FareyeVur-debug.apk'
+
+# --- 1. JDK bul ---
+$jdk = Get-ChildItem "$env:LOCALAPPDATA\Java" -Directory -Filter 'jdk-*' | Sort-Object Name -Descending | Select-Object -First 1
+if (!$jdk) { throw "JDK bulunamadı ($env:LOCALAPPDATA\Java). Önce MS JDK zip açılmalı." }
+$env:JAVA_HOME = $jdk.FullName
+$env:PATH = "$($jdk.FullName)\bin;$env:PATH"
+java -version
+
+# --- 2. SDK paketleri ---
+$env:ANDROID_HOME = $SdkDir
+$env:PATH = "$SdkDir\cmdline-tools\latest\bin;$env:PATH"
+$sm = "$SdkDir\cmdline-tools\latest\bin\sdkmanager.bat"
+1..100 | ForEach-Object { 'y' } | & $sm --licenses | Out-Null
+& $sm 'platform-tools' 'platforms;android-34' 'build-tools;34.0.0'
+$BT = "$SdkDir\build-tools\34.0.0"
+$androidJar = "$SdkDir\platforms\android-34\android.jar"
+if (!(Test-Path $androidJar)) { throw "android.jar yok: $androidJar" }
+
+# --- 3. AAR aç + sınıfyolu kur ---
+if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
+New-Item -ItemType Directory -Force "$Stage/flats", "$Stage/gen", "$Stage/classes", "$Stage/dex", "$Stage/aar" | Out-Null
+$manifest = Get-Content (Join-Path $DepsDir 'manifest.json') -Raw | ConvertFrom-Json
+$toolchain = @('kotlin-compiler-embeddable', 'kotlin-daemon-embeddable', 'kotlin-script-runtime',
+    'kotlin-reflect', 'trove4j', 'kotlin-test', 'junit', 'truth')
+$cpJars = @()
+$aarList = @()
+foreach ($e in $manifest) {
+    if ($e.a -in $toolchain) { continue }
+    if ($e.ext -eq 'jar') { $cpJars += $e.file }
+    else {
+        $d = Join-Path "$Stage/aar" "$($e.g).$($e.a)"
+        New-Item -ItemType Directory -Force $d | Out-Null
+        Expand-Archive -Force $e.file "$d/_x"
+        $cj = Join-Path "$d/_x" 'classes.jar'
+        if (Test-Path $cj) { $cpJars += $cj }
+        $aarList += $d
+    }
+}
+# kotlin derleyici + compose eklentisi
+$embed = ($manifest | Where-Object { $_.a -eq 'kotlin-compiler-embeddable' }).file
+$plugin = Join-Path $DepsDir 'androidx.compose.compiler/compiler-1.5.14.jar'
+if (!(Test-Path $embed)) { throw "embeddable compiler yok" }
+if (!(Test-Path $plugin)) { throw "compose compiler plugin yok: $plugin" }
+
+# --- 4. aapt2 compile + link ---
+$appRes = Join-Path $ProjectDir 'app\src\main\res'
+$appMan = Join-Path $ProjectDir 'app\src\main\AndroidManifest.xml'
+$flats = @()
+$i = 0
+foreach ($d in $aarList) {
+    $res = Join-Path "$d/_x" 'res'
+    if ((Test-Path $res) -and (Get-ChildItem $res -Recurse -File | Select-Object -First 1)) {
+        $o = "$Stage/flats/lib$i.zip"
+        & "$BT\aapt2.exe" compile --dir $res -o $o
+        $flats += $o; $i++
+    }
+}
+$appFlat = "$Stage/flats/app.zip"
+& "$BT\aapt2.exe" compile --dir $appRes -o $appFlat
+$flats += $appFlat
+$linkArgs = @('link', '-o', "$Stage/base.apk", '-I', $androidJar,
+    '--manifest', $appMan,
+    '--min-sdk-version', '24', '--target-sdk-version', '34',
+    '--version-code', '1', '--version-name', '1.0') + $flats
+& "$BT\aapt2.exe" @linkArgs
+
+# --- 5. kotlinc ---
+$src = Join-Path $ProjectDir 'app\src\main\java\com\jenjenrosso\fareyevur\MainActivity.kt'
+$cp = ($cpJars + @($androidJar)) -join ';'
+& "$($jdk.FullName)\bin\java.exe" -cp $embed org.jetbrains.kotlin.cli.jvm.K2JVMCompiler `
+    -no-stdlib -no-reflect -jvm-target 1.8 `
+    -Xplugin=$plugin `
+    -cp $cp -d "$Stage/classes" $src
+
+# --- 6. d8 ---
+$d8cp = ($cpJars) -join ';'
+& "$BT\d8.bat" --lib $androidJar --min-api 24 --output "$Stage/dex" --classpath $d8cp (Get-ChildItem "$Stage/classes" -Recurse -Filter '*.class' | ForEach-Object { $_.FullName })
+
+# --- 7. dex'i APK'ye koy + hizala + imzala ---
+Copy-Item "$Stage/base.apk" "$Stage/aligned-input.apk"
+& "$($jdk.FullName)\bin\jar.exe" uf "$Stage/aligned-input.apk" -C "$Stage/dex" classes.dex
+& "$BT\zipalign.exe" -f 4 "$Stage/aligned-input.apk" "$Stage/aligned.apk"
+$ks = Join-Path $WorkDir 'debug.keystore'
+if (!(Test-Path $ks)) {
+    & "$($jdk.FullName)\bin\keytool.exe" -genkeypair -keystore $ks -alias androiddebugkey `
+        -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10950 `
+        -dname 'CN=Android Debug,O=Android,C=US'
+}
+& "$BT\apksigner.bat" sign --ks $ks --ks-pass:android --key-pass:android --out $OutApk "$Stage/aligned.apk"
+
+# --- 8. doğrula ---
+& "$BT\apksigner.bat" verify --print-certs $OutApk
+& "$BT\aapt2.exe" dump badging $OutApk | Select-Object -First 6
+"APK: $OutApk ($([math]::Round((Get-Item $OutApk).Length/1MB,1)) MB)"

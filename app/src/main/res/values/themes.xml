@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.FareyeVur" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/ic_launcher_background</item>
+        <item name="android:statusBarColor">#2E7D32</item>
+        <item name="android:navigationBarColor">#1B5E20</item>
+    </style>
+</resources>
