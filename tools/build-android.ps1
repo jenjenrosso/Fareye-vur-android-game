@@ -81,6 +81,9 @@ New-Item -ItemType Directory -Force "$stageSrc/res", "$stageSrc/java" | Out-Null
 Copy-Item (Join-Path $ProjectDir 'app\src\main\res\*') "$stageSrc/res" -Recurse -Force
 Copy-Item (Join-Path $ProjectDir 'app\src\main\AndroidManifest.xml') "$stageSrc/AndroidManifest.xml" -Force
 Copy-Item (Join-Path $ProjectDir 'app\src\main\java\*') "$stageSrc/java" -Recurse -Force
+[xml]$manXml = Get-Content "$stageSrc/AndroidManifest.xml" -Raw
+$manXml.manifest.SetAttribute('package', 'com.jenjenrosso.fareyevur')
+$manXml.Save("$stageSrc/AndroidManifest.xml")
 $appRes = "$stageSrc/res"
 $appMan = "$stageSrc/AndroidManifest.xml"
 $flats = @()
@@ -101,19 +104,25 @@ $linkArgs = @('link', '-o', "$Stage/base.apk", '-I', $androidJar,
     '--min-sdk-version', '24', '--target-sdk-version', '34',
     '--version-code', '1', '--version-name', '1.0') + $flats
 & "$BT\aapt2.exe" @linkArgs
+if ($LASTEXITCODE -ne 0) { throw "aapt2 link basarisiz" }
 
 # --- 5. kotlinc ---
-$src = Get-ChildItem "$stageSrc/java" -Recurse -Filter '*.kt' | ForEach-Object { $_.FullName }
+$srcList = Get-ChildItem "$stageSrc/java" -Recurse -Filter '*.kt' | ForEach-Object { $_.FullName }
 $cp = ($cpJars + @($androidJar)) -join ';'
-$kotlincCp = ($embed, $stdlibJar, $annotationsJar | Where-Object { $_ }) -join ';'
-& "$($jdk.FullName)\bin\java.exe" -cp $kotlincCp org.jetbrains.kotlin.cli.jvm.K2JVMCompiler `
-    -no-stdlib -no-reflect -jvm-target 1.8 `
-    -Xplugin=$plugin `
-    -cp $cp -d "$Stage/classes" $src
+$kotlincCp = (@($embed) + @($manifest | ForEach-Object { $_.file } | Where-Object { $_ -like '*.jar' })) -join ';'
+"PLUGIN PATH: $plugin"
+"EMBED: $embed"
+if (!(Test-Path $plugin)) { throw "compose plugin yok: $plugin" }
+$kotlincArgs = @('-no-stdlib', '-no-reflect', '-jvm-target', '1.8', "-Xplugin=$plugin", '-cp', $cp, '-d', "$Stage/classes") + $srcList
+& "$($jdk.FullName)\bin\java.exe" -cp $kotlincCp org.jetbrains.kotlin.cli.jvm.K2JVMCompiler @kotlincArgs
+if ($LASTEXITCODE -ne 0) { throw "kotlinc basarisiz" }
 
 # --- 6. d8 ---
 $d8cp = ($cpJars) -join ';'
-& "$BT\d8.bat" --lib $androidJar --min-api 24 --output "$Stage/dex" --classpath $d8cp (Get-ChildItem "$Stage/classes" -Recurse -Filter '*.class' | ForEach-Object { $_.FullName })
+$dexInputs = Join-Path "$Stage/dex" 'inputs.txt'
+Get-ChildItem "$Stage/classes" -Recurse -Filter '*.class' | ForEach-Object { $_.FullName } | Set-Content $dexInputs -Encoding ASCII
+& "$BT\d8.bat" --lib $androidJar --min-api 24 --output "$Stage/dex" --classpath $d8cp "@$dexInputs"
+if ($LASTEXITCODE -ne 0) { throw "d8 basarisiz" }
 
 # --- 7. dex'i APK'ye koy + hizala + imzala ---
 Copy-Item "$Stage/base.apk" "$Stage/aligned-input.apk"
@@ -125,7 +134,7 @@ if (!(Test-Path $ks)) {
         -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10950 `
         -dname 'CN=Android Debug,O=Android,C=US'
 }
-& "$BT\apksigner.bat" sign --ks $ks --ks-pass:android --key-pass:android --out $OutApk "$Stage/aligned.apk"
+& "$BT\apksigner.bat" sign --ks $ks --ks-pass pass:android --key-pass pass:android --out $OutApk "$Stage/aligned.apk"
 
 # --- 8. doğrula ---
 & "$BT\apksigner.bat" verify --print-certs $OutApk
