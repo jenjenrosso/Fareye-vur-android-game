@@ -1,9 +1,10 @@
 # Gradle'siz tam derleme: aapt2 + kotlinc(embeddable) + d8 + zipalign + apksigner
 param(
-    [string]$ProjectDir = "C:\Users\mskaraoglu\Desktop\Python çalışmalar\ANTIGRAVITY\Google Play Store\Oyunlar\Fareye Vur",
+    [string]$ProjectDir = "",
     [string]$WorkDir = "$env:TEMP\fareye-build",
     [string]$SdkDir = "$env:LOCALAPPDATA\Android\Sdk"
 )
+if (!$ProjectDir) { $ProjectDir = Split-Path $PSScriptRoot -Parent }
 $ErrorActionPreference = 'Stop'
 
 $DepsDir = Join-Path $WorkDir 'deps'
@@ -50,6 +51,7 @@ foreach ($e in $manifest) {
     if ($e.a -in $toolchain) { continue }
     if ($e.ext -eq 'aar' -and $hasAndroidVariant.ContainsKey("$($e.g):$($e.a)")) { continue }
     if ($e.ext -eq 'jar' -and $jvmPresent.ContainsKey("$($e.g):$($e.a)")) { continue }
+    if ($e.g -eq 'androidx.collection' -and $e.a -eq 'collection-ktx') { continue }
     if ($e.ext -eq 'jar') { $cpJars += $e.file }
     else {
         $d = Join-Path "$Stage/aar" "$($e.g).$($e.a)"
@@ -65,13 +67,22 @@ foreach ($e in $manifest) {
 }
 # kotlin derleyici + compose eklentisi
 $embed = ($manifest | Where-Object { $_.a -eq 'kotlin-compiler-embeddable' }).file
+$stdlibJar = ($manifest | Where-Object { $_.g -eq 'org.jetbrains.kotlin' -and $_.a -eq 'kotlin-stdlib' }).file
+$annotationsJar = ($manifest | Where-Object { $_.g -eq 'org.jetbrains' -and $_.a -eq 'annotations' }).file
 $plugin = Join-Path $DepsDir 'androidx.compose.compiler/compiler-1.5.14.jar'
 if (!(Test-Path $embed)) { throw "embeddable compiler yok" }
 if (!(Test-Path $plugin)) { throw "compose compiler plugin yok: $plugin" }
 
 # --- 4. aapt2 compile + link ---
-$appRes = Join-Path $ProjectDir 'app\src\main\res'
-$appMan = Join-Path $ProjectDir 'app\src\main\AndroidManifest.xml'
+# Proje yolu Türkçe karakter içeriyor; aapt2 için ASCII stage alanına kopyala
+$stageSrc = "$Stage/src"
+if (Test-Path $stageSrc) { Remove-Item -Recurse -Force $stageSrc }
+New-Item -ItemType Directory -Force "$stageSrc/res", "$stageSrc/java" | Out-Null
+Copy-Item (Join-Path $ProjectDir 'app\src\main\res\*') "$stageSrc/res" -Recurse -Force
+Copy-Item (Join-Path $ProjectDir 'app\src\main\AndroidManifest.xml') "$stageSrc/AndroidManifest.xml" -Force
+Copy-Item (Join-Path $ProjectDir 'app\src\main\java\*') "$stageSrc/java" -Recurse -Force
+$appRes = "$stageSrc/res"
+$appMan = "$stageSrc/AndroidManifest.xml"
 $flats = @()
 $i = 0
 foreach ($d in $aarList) {
@@ -92,9 +103,10 @@ $linkArgs = @('link', '-o', "$Stage/base.apk", '-I', $androidJar,
 & "$BT\aapt2.exe" @linkArgs
 
 # --- 5. kotlinc ---
-$src = Join-Path $ProjectDir 'app\src\main\java\com\jenjenrosso\fareyevur\MainActivity.kt'
+$src = Get-ChildItem "$stageSrc/java" -Recurse -Filter '*.kt' | ForEach-Object { $_.FullName }
 $cp = ($cpJars + @($androidJar)) -join ';'
-& "$($jdk.FullName)\bin\java.exe" -cp $embed org.jetbrains.kotlin.cli.jvm.K2JVMCompiler `
+$kotlincCp = ($embed, $stdlibJar, $annotationsJar | Where-Object { $_ }) -join ';'
+& "$($jdk.FullName)\bin\java.exe" -cp $kotlincCp org.jetbrains.kotlin.cli.jvm.K2JVMCompiler `
     -no-stdlib -no-reflect -jvm-target 1.8 `
     -Xplugin=$plugin `
     -cp $cp -d "$Stage/classes" $src
