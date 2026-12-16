@@ -34,14 +34,30 @@ $manifest = Get-Content (Join-Path $DepsDir 'manifest.json') -Raw | ConvertFrom-
 $toolchain = @('kotlin-compiler-embeddable', 'kotlin-daemon-embeddable', 'kotlin-script-runtime',
     'kotlin-reflect', 'trove4j', 'kotlin-test', 'junit', 'truth')
 $cpJars = @()
+$hasAndroidVariant = @{}
+foreach ($e in $manifest) {
+    if ($e.ext -eq 'aar' -and $e.a.EndsWith('-android')) {
+        $hasAndroidVariant["$($e.g):$($e.a.Substring(0, $e.a.Length - 8))"] = $true
+    }
+}
+# KMP kökleri -jvm varken düşer (aynı sınıflar iki kez dex'e girer)
+$jvmPresent = @{}
+foreach ($e in $manifest) {
+    if ($e.a.EndsWith('-jvm')) { $jvmPresent["$($e.g):$($e.a.Substring(0, $e.a.Length - 4))"] = $true }
+}
 $aarList = @()
 foreach ($e in $manifest) {
     if ($e.a -in $toolchain) { continue }
+    if ($e.ext -eq 'aar' -and $hasAndroidVariant.ContainsKey("$($e.g):$($e.a)")) { continue }
+    if ($e.ext -eq 'jar' -and $jvmPresent.ContainsKey("$($e.g):$($e.a)")) { continue }
     if ($e.ext -eq 'jar') { $cpJars += $e.file }
     else {
         $d = Join-Path "$Stage/aar" "$($e.g).$($e.a)"
         New-Item -ItemType Directory -Force $d | Out-Null
-        Expand-Archive -Force $e.file "$d/_x"
+        $tmpZip = Join-Path $d '_x.zip'
+        Copy-Item $e.file $tmpZip -Force
+        Expand-Archive -Force $tmpZip "$d/_x"
+        Remove-Item $tmpZip -Force
         $cj = Join-Path "$d/_x" 'classes.jar'
         if (Test-Path $cj) { $cpJars += $cj }
         $aarList += $d
